@@ -126,3 +126,12 @@ class AnimateSceneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShadingTests(unittest.TestCase):
+    def test_render_takes_the_five_mode_names_and_the_older_ones(self):
+        # The viewer's raster modes (2026-11-30): Standard, Standard + Wireframe, Clay, Clay + Wireframe.
+        for s in ("original", "original_wire", "clay", "clay_wire", "normal", "wireframe"):
+            self.assertEqual(a.request_body("render", {"shading": s})["shading"], s)
+        with self.assertRaises(ValueError):
+            a.request_body("playblast", {"shading": "pathtraced"})
