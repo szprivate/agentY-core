@@ -58,11 +58,11 @@ SCATTER_TYPES = ("pine", "tree", "bush", "grass", "rock", "column", "lamp", "mod
 ERODE_MODES = ("both", "hydraulic", "thermal")
 ERODE_FOLLOW = ("flow", "deposit", "erosion", "wetness", "dry")
 RENDER_FORMATS = ("mp4", "mov", "webm", "png")
-# The 3D space's raster shading modes: Standard, Standard + Wireframe, Clay, Clay + Wireframe
-# (the Pathtracer is render's `renderer`). The viewer reads the older normal / wireframe as
-# original / original_wire, so they are still let through.
-SHADINGS = ("original", "original_wire", "clay", "clay_wire")
-OLD_SHADINGS = ("normal", "wireframe")
+# The 3D space's raster shading modes: Standard, Standard + Wireframe, Clay, Clay + Wireframe,
+# Wireframe (the Pathtracer is render's `renderer`). The viewer reads the older normal as
+# original, so it is still let through.
+SHADINGS = ("original", "original_wire", "clay", "clay_wire", "wireframe")
+OLD_SHADINGS = ("normal",)
 
 
 def _error(msg: str) -> str:
@@ -166,7 +166,7 @@ def animate_scene(action: str, options: Optional[dict] = None, timeout_seconds: 
             when it leans over 25 degrees - report those numbers, and fix the ground or add smooth when warned.
             Render: "render" {camera (name; "" = the free view; default the active one), clip (that clip's frames)
             or from / to, name (the file: output/previz/<name>.<format> by the export rule), format (mp4 | mov |
-            webm | png), shading (original = Standard | original_wire = Standard + Wireframe | clay | clay_wire), width / height (else the camera's),
+            webm | png), shading (original = Standard | original_wire = Standard + Wireframe | clay | clay_wire | wireframe), width / height (else the camera's),
             scale (%), background, add_node (a loader node on the canvas, default the scene's setting)} ->
             result.path; "playblast" {camera, clip or from / to, scale, format, shading, hud, note} (the view as drawn
             with a heads-up display, into the History).
@@ -278,7 +278,7 @@ def render_turntables(
         degrees: How far the camera turns over each clip (360 = once round).
         name: Prefix of the files (default the shot's name): <name>_<clip>_turntable.<format>.
         format: mp4 | mov | webm | png.
-        shading: original (Standard) | original_wire (Standard + Wireframe) | clay | clay_wire.
+        shading: original (Standard) | original_wire (Standard + Wireframe) | clay | clay_wire | wireframe.
         width: Render width in px (0 = the camera's resolution, 1920 x 1080 by default).
         height: Render height in px.
         distance: Metres from the subject (0 = fit it, over the whole clip).

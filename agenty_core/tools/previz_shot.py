@@ -827,7 +827,7 @@ def render_camera_move(
         width: Render width in px (video encoders want even numbers).
         height: Render height in px.
         ease: "linear" (constant speed, default), "smooth" (eases in and out) or "hold".
-        shading: "original" (Standard) | "original_wire" (Standard + Wireframe) | "clay" (grey layout look) | "clay_wire".
+        shading: "original" (Standard) | "original_wire" (Standard + Wireframe) | "clay" (grey layout look) | "clay_wire" | "wireframe".
         background: "viewer" | "color" (then `color`, e.g. the sky's colour).
         color: Background colour for background="color".
         keep_world: Keep a world's terrain / scatter / lamps in the render.
