@@ -374,3 +374,117 @@ def atlas_chisel(prompt: str, world: str = "", frame: int = -1, camera: Optional
     return _chisel(prompt, world, frame, camera, image_path, mask_path, mask_white_is, depth_path, z_min, z_max,
                    fov, style_image, ctx, voxel_size, voxel_grid, seed, num_steps, enhance_prompt, timeout_s,
                    output_dir)
+
+
+# -- a whole world from a blockout: Chisel from a ring of cameras ------------------------------------------------
+#
+# World Labs' Chisel idea: block a place out in 3D (boxes, rough models), say what it is, and let Atlas paint it.
+# One atlasChisel task with SEVERAL target frames - each a camera and the blockout's depth seen from it - and
+# returnDepth paints every view of the same place and answers depth for each; those views become an ordinary
+# Atlas world (world.json + world.glb, the first view's camera frame), so Render view, Chisel this view, the
+# views / point cloud and the splat export all work on it. The cameras and the depth are in the blockout's own
+# space and units, so ``scene_coords`` in world.json lets the viewer put the world back where the blockout is.
+
+MIN_WORLD_VIEWS = 2          # returnDepth needs 2 - 256 targets
+MAX_WORLD_VIEWS = 16         # more is slow and costly; the viewer offers 4 - 16
+
+
+def _scene_camera(view: dict) -> dict:
+    """A view of the blockout -> an Atlas camera on the 1280 x 720 grid, in the scene's own frame.
+
+    ``view``: {"camera_world": 16 numbers (three.js matrixWorld, column-major), "fov": vertical degrees of the
+    16:9 picture} or an Atlas camera {extrinsics, intrinsics} given as it is."""
+    from agenty_core.tools import atlas_render as ar
+    if _is_api_camera(view.get("camera")):
+        return _on_grid(view["camera"])
+    cw = view.get("camera_world")
+    if not isinstance(cw, (list, tuple)) or len(cw) != 16:
+        raise AtlasError("each view needs camera_world (16 numbers) or an Atlas camera", "args")
+    R, t = ar.viewer_pose_to_mesh([float(x) for x in cw])
+    fov = float(view.get("fov") or _DEFAULT_FOV)
+    fov = max(ar.MIN_FOV, min(ar.MAX_FOV, fov))
+    gw, gh = wl._GRID
+    fy = (gh / 2.0) / math.tan(math.radians(fov) / 2.0)
+    K = {"fx": fy, "fy": fy, "cx": gw / 2.0, "cy": gh / 2.0, "width": gw, "height": gh}
+    return wl.camera_to_api(R, t, K)
+
+
+def build_world_request(prompt: str, cameras: list, depths: list, style: Optional[dict] = None,
+                        voxel_size: float = 0.0, voxel_grid: str = "", seed: int = -1, num_steps: int = 0,
+                        enhance_prompt: bool = True) -> dict:
+    """The ``atlasChisel`` body for a world: one target frame per camera, each with its depth, returnDepth on."""
+    if not (MIN_WORLD_VIEWS <= len(cameras) <= MAX_WORLD_VIEWS):
+        raise AtlasError(f"a world from geometry needs {MIN_WORLD_VIEWS} - {MAX_WORLD_VIEWS} views", "args")
+    if len(depths) != len(cameras) or any(d is None for d in depths):
+        raise AtlasError("every view needs the blockout's depth seen from its camera", "args")
+    body = build_request(prompt, cameras[0], None, None, depths[0], [], style, voxel_size, voxel_grid, seed,
+                         num_steps, enhance_prompt)
+    body["targetFrames"] = [{"camera": _on_grid(c), "depth": d} for c, d in zip(cameras, depths)]
+    body["returnDepth"] = True
+    return body
+
+
+@wl._guard
+def _chisel_world(name, prompt, views, style_image, voxel_size, voxel_grid, seed, num_steps, enhance_prompt,
+                  mesh_detail, timeout_s, output_dir):
+    if not wl._slug(name):
+        raise AtlasError("give the world a name", "args")
+    if not isinstance(views, list) or not views:
+        raise AtlasError("give the views: [{camera_world, fov, depth_path, z_min, z_max}, ...]", "args")
+    wd = wl._world_dir(name, output_dir)
+    if (wd / "world.json").exists():
+        raise AtlasError(f"a world named '{wl._slug(name)}' already exists; pick another name", "args")
+    cams, depths, inputs = [], [], []
+    for i, v in enumerate(views):
+        if not isinstance(v, dict) or not str(v.get("depth_path") or "").strip():
+            raise AtlasError(f"view {i + 1} has no depth_path", "args")
+        cams.append(_scene_camera(v))
+        depths.append(depth_input(v["depth_path"], float(v.get("z_min") or 0.0), float(v.get("z_max") or 0.0)))
+        inputs.append({"path": str(v["depth_path"]), "z_min": v.get("z_min"), "z_max": v.get("z_max")})
+    style = wl._image_input(style_image) if str(style_image or "").strip() else None
+    body = build_world_request(prompt, cams, depths, style, voxel_size, voxel_grid, seed, num_steps, enhance_prompt)
+    op = wl._request("POST", f"/tasks:{TASK}", json_body=body, idem=f"agenty-{uuid.uuid4().hex}")
+    job = {"kind": "create", "task": TASK, "source": "chisel", "name": wl._slug(name), "world_dir": str(wd),
+           "prompt": prompt, "cameras": [tf["camera"] for tf in body["targetFrames"]], "input_depths": inputs,
+           "mesh_opts": {"stride": max(1, int(mesh_detail or 4))}, "voxel_size": body.get("voxelSize"),
+           "seed": (body.get("modelParameters") or {}).get("seed")}
+    return wl._run(job, op, timeout_s)
+
+
+@tool
+def atlas_chisel_world(name: str, prompt: str, views: list[dict], style_image: str = "", voxel_size: float = 0.0,
+                       voxel_grid: str = "", seed: int = -1, num_steps: int = 0, enhance_prompt: bool = True,
+                       mesh_detail: int = 4, timeout_s: int = 900, output_dir: str = "") -> str:
+    """Make a whole Atlas world from a 3D blockout with World Labs Atlas Chisel ("world from geometry"):
+    rough boxes / models give the layout, the prompt the look. Atlas paints the blockout from every view
+    in ONE task (the views agree with each other) and answers depth for each; the views become a normal
+    Atlas world (world.glb + views), placed in the blockout's own space. One billed Atlas task with
+    several pictures (the user's World Labs credits); do not loop it.
+
+    The ComfyUI Image Viewer's 3D space does all of this from its Atlas menu ("New world from the
+    scene's geometry…"): it renders the depth of the blockout from a ring of cameras.
+
+    Args:
+        name: the new world's name (a-z, 0-9, _ -); output/3d_scenes/atlas/<name>/.
+        prompt: required. What the place is: materials, era, light, mood ("a sunlit cloister courtyard
+            with a stone fountain"). The geometry gives the layout, so describe the look, not the layout.
+        views: 2 - 16 views, each {"camera_world": [16] three.js camera matrixWorld (column-major) in the
+            blockout's space, "fov": vertical degrees of the 16:9 picture, "depth_path": planar depth of
+            the blockout from that camera (linear .exr in scene units, or a log-depth .png with "z_min" /
+            "z_max")}; or {"camera": an Atlas camera, "depth_path", ...}. The first view is the world's
+            origin. Overlapping views (an orbit around the place, or turning on the spot) mesh best.
+        style_image: a picture whose look to match (optional).
+        voxel_size: 0 - 0.4, simplify the blockout first (0.05 - 0.15 for a rough one).
+        voxel_grid: "world" or "gauge" voxel grid orientation (with voxel_size).
+        seed: >= 0 for a fixed seed. num_steps: 1 - 100 (0 = model default).
+        enhance_prompt: let Atlas expand the prompt (default true).
+        mesh_detail: depth-grid stride for world.glb (2 fine, 4, 8 light).
+        timeout_s: how long to wait; on timeout the error carries operation_id for atlas_fetch.
+        output_dir: where Atlas worlds live, if not ComfyUI's output/3d_scenes/atlas.
+
+    Returns:
+        JSON like atlas_create_world's (name, world_dir, glb, frames, mesh, prompt_used, operation_id)
+        or {"error", "error_kind"}. atlas_open_in_viewer then shows it standing on the blockout's place.
+    """
+    return _chisel_world(name, prompt, views, style_image, voxel_size, voxel_grid, seed, num_steps,
+                         enhance_prompt, mesh_detail, timeout_s, output_dir)

@@ -795,6 +795,20 @@ def _frame_entry(world: dict, wd: Path, i: int, fr: dict, src: str, op_id: str) 
     return entry
 
 
+def _blockout_depth(wd: Path, entry: dict, given: Optional[dict]) -> None:
+    """A Chisel view Atlas answered without depth: mesh it on the blockout's own depth instead."""
+    import shutil
+    if not given or not given.get("path") or not Path(given["path"]).is_file():
+        return
+    src = Path(given["path"])
+    dest = wd / f"depth_{entry['id']:03d}{src.suffix.lower()}"
+    shutil.copyfile(src, dest)
+    entry["depth"] = dest.name
+    entry["depth_from"] = "blockout"
+    if dest.suffix == ".png":
+        entry["depth_log"] = {"zMin": float(given.get("z_min") or 0.0), "zMax": float(given.get("z_max") or 0.0)}
+
+
 def build_world_mesh(wd: Path, world: dict, stride: int = 4, max_jump: float = 0.15,
                      conf_min: float = 0.1, max_depth: float = 0.0) -> dict:
     """Rebuild ``world.glb`` from every frame that has a depth map."""
@@ -919,10 +933,21 @@ def _finish(job: dict, op: dict, output_dir: str = "") -> str:
         if resp.get("promptUsed") and not world.get("prompt_used"):
             world["prompt_used"] = resp["promptUsed"]
     first = len(world["frames"])
+    chisel = kind == "create" and src == "chisel"
+    if chisel:
+        # A world from a blockout: the cameras and the depth are the blockout's, in its own space and units.
+        world["scene_coords"] = True
+        for k in ("voxel_size", "seed"):
+            if job.get(k) is not None:
+                world[k] = job[k]
     for j, fr in enumerate(frames):
-        if not fr.get("camera") and job.get("cameras"):
-            fr = {**fr, "camera": job["cameras"][j]}
-        world["frames"].append(_frame_entry(world, wd, first + j, fr, src, op_id))
+        cams = job.get("cameras") or []
+        if j < len(cams) and (chisel or not fr.get("camera")):
+            fr = {**fr, "camera": cams[j]}
+        entry = _frame_entry(world, wd, first + j, fr, src, op_id)
+        if chisel and not entry.get("depth"):
+            _blockout_depth(wd, entry, (job.get("input_depths") or [])[j] if j < len(job.get("input_depths") or []) else None)
+        world["frames"].append(entry)
     world["operations"].append({"id": op_id, "task": job["task"], "when": time.strftime("%Y-%m-%dT%H:%M:%S")})
     if kind == "create" and src == "text":
         for fr in world["frames"]:

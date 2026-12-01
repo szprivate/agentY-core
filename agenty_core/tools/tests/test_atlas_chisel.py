@@ -173,3 +173,93 @@ class ChiselTests(Base):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+def _cam_world(pos, yaw_deg=0.0):
+    """A three.js matrixWorld (column-major) of a camera at pos turned yaw degrees about +Y."""
+    import math
+    a = math.radians(yaw_deg)
+    cs, sn = math.cos(a), math.sin(a)
+    # columns: right, up, back, position
+    return [cs, 0, -sn, 0, 0, 1, 0, 0, sn, 0, cs, 0, pos[0], pos[1], pos[2], 1]
+
+
+class ChiselWorldTests(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(w, "_publish", lambda path: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    file, body = ChiselTests.file, ChiselTests.body
+
+    def views(self, n=3):
+        out = []
+        for i in range(n):
+            d = self.file(f"depth{i}.png", png_bytes())
+            out.append({"camera_world": _cam_world([2.0 + i, 1.5, 6.0], 30 * i), "fov": 40, "depth_path": d,
+                        "z_min": 2.0, "z_max": 20.0})
+        return out
+
+    def world_op(self, n=3, depth=True):
+        frames = []
+        for i in range(n):
+            f = {"imageAsset": {"assetId": f"asset_img{i}", "url": f"https://dl/img{i}.png"}}
+            if depth:
+                f["depth"] = {"depthAsset": {"assetId": f"asset_d{i}", "url": f"https://dl/d{i}.exr"}}
+            frames.append(f)
+        return done_op("op_w", {"frames": frames, "promptUsed": "a courtyard"})
+
+    def test_a_world_from_a_blockout_is_one_task_with_every_view(self):
+        out = self.run_tool(c.atlas_chisel_world, {("POST", "/tasks:atlasChisel"): self.world_op()},
+                            name="Court", prompt="a sunlit cloister", views=self.views(), voxel_size=0.1, seed=3)
+        self.assertEqual(out["status"], "ok", out)
+        b = self.body()
+        self.assertTrue(b["returnDepth"])
+        self.assertEqual(len(b["targetFrames"]), 3)
+        self.assertEqual(b["contextFrames"], [])
+        self.assertEqual(b["voxelSize"], 0.1)
+        tf = b["targetFrames"][1]
+        self.assertEqual(tf["camera"]["extrinsics"]["position"], [3.0, 1.5, 6.0])
+        self.assertEqual(tf["camera"]["intrinsics"]["width"], 1280)
+        self.assertAlmostEqual(tf["camera"]["intrinsics"]["fy"], 360 / 0.36397, delta=1.0)  # tan(20 deg)
+        self.assertEqual((tf["depth"]["zMin"], tf["depth"]["zMax"]), (2.0, 20.0))
+        wd = Path(out["world_dir"])
+        world = json.loads((wd / "world.json").read_text())
+        self.assertTrue(world["scene_coords"])
+        self.assertEqual(len(world["frames"]), 3)
+        self.assertEqual(world["frames"][2]["source"], "chisel")
+        # the frames keep the blockout's cameras, not whatever Atlas answered
+        self.assertEqual(world["frames"][0]["camera"]["extrinsics"]["position"], [2.0, 1.5, 6.0])
+        self.assertTrue((wd / "world.glb").exists())
+
+    def test_without_depth_back_the_blockout_depth_is_meshed(self):
+        out = self.run_tool(c.atlas_chisel_world, {("POST", "/tasks:atlasChisel"): self.world_op(2, depth=False)},
+                            name="Court2", prompt="a ruin", views=self.views(2))
+        self.assertEqual(out["status"], "ok", out)
+        world = json.loads((Path(out["world_dir"]) / "world.json").read_text())
+        f0 = world["frames"][0]
+        self.assertEqual(f0["depth_from"], "blockout")
+        self.assertEqual(f0["depth_log"], {"zMin": 2.0, "zMax": 20.0})
+
+    def test_the_world_opens_where_the_blockout_is(self):
+        from agenty_core.tools import atlas_render as ar
+        out = self.run_tool(c.atlas_chisel_world, {("POST", "/tasks:atlasChisel"): self.world_op(2)},
+                            name="Court3", prompt="a ruin", views=self.views(2))
+        wd = Path(out["world_dir"])
+        scene = ar.world_scene(wd, w._load_world(wd))
+        model, cam = scene["items"]
+        self.assertEqual(model["position"], [2.0, 1.5, 6.0])
+        self.assertEqual(model["atlasOrient"], {"frames": 2})
+        self.assertEqual(cam["position"], [2.0, 1.5, 6.0])
+        self.assertAlmostEqual(cam["fov"], 40.0, places=2)
+
+    def test_world_errors_before_anything_is_billed(self):
+        v = self.views(2)
+        for kw, frag in [({"views": v[:1]}, "2 - 16"), ({"views": [{**v[0], "depth_path": ""}, v[1]]}, "depth_path"),
+                         ({"views": v, "prompt": ""}, "prompt"), ({"views": [{"fov": 40, "depth_path": v[0]["depth_path"],
+                                                                               "z_min": 2, "z_max": 3}, v[1]]}, "camera_world")]:
+            args = {"name": "X", "prompt": "a ruin", **kw}
+            out = self.run_tool(c.atlas_chisel_world, {}, **args)
+            self.assertIn(frag, out.get("error", ""), (kw, out))
+        self.assertFalse([x for x in self.calls if x[1].endswith("tasks:atlasChisel")])

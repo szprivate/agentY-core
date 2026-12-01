@@ -485,10 +485,23 @@ def world_scene(wd: Path, world: dict) -> dict:
     base = wl._first_posed(world)
     K = wl.grid_intrinsics(base)
     fov = math.degrees(2.0 * math.atan((K["height"] / 2.0) / K["fy"]))
-    cam = camera_item([(0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], fov)], fov, wl._GRID)
+    pos, rot = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    model = model_item(str(wd / world["glb"]), f"Atlas: {world['name']}")
+    if world.get("scene_coords"):
+        # A world chiselled from a blockout: its cameras are in the blockout's space, the mesh in the first meshed
+        # view's frame - so the world goes where the blockout is, upright as it was (auto-orient stands down).
+        from agenty_core.tools.previz_shot import matrix_to_euler
+        meshed = [f for f in world["frames"] if f.get("depth") and f.get("camera")]
+        first = wl.normalize_camera((meshed or [None])[0]["camera"]) if meshed else base
+        pos, rot = [float(v) for v in first["t"]], matrix_to_euler(first["R"])
+        model["position"], model["rotation"] = [round(v, 6) for v in pos], [round(v, 4) for v in rot]
+        model["atlasOrient"] = {"frames": len(meshed)}
+        K0 = first["K"]
+        fov = math.degrees(2.0 * math.atan((K0["height"] / 2.0) / K0["fy"]))
+    cam = camera_item([(0, pos, rot, fov)], fov, wl._GRID)
     cam["id"], cam["name"] = "atlascam", "Atlas camera"
     cam["tracks"] = {}
-    scene = {"version": 1, "items": [model_item(str(wd / world["glb"]), f"Atlas: {world['name']}"), cam],
+    scene = {"version": 1, "items": [model, cam],
              "activeCamera": "atlascam", "fps": 24.0, "length": 1, "lengthSet": True}
     return scene
 
