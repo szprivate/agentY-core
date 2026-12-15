@@ -6,6 +6,10 @@ is needed. The world is written out as a Nerfstudio dataset (``transforms.json``
 ``images/``, and ``points.ply`` unprojected from the depth maps as the starting splats) and Brush trains on
 it. A folder that already is a Nerfstudio (``transforms.json``) or COLMAP (``sparse/``) dataset works too.
 
+Pictures without cameras work as well: a Dataset of the ComfyUI Image Viewer (``agent/lora_datasets/<name>``, set
+up in its Dataset tab) or a plain folder of pictures. Their cameras are found first with COLMAP (``splat_images``)
+inside the background child (``splat_pipeline``), which then runs Brush; the job's ``stage.json`` says which.
+
 Training takes minutes to half an hour, so it runs as a background process: ``train_splat`` starts it and
 waits up to ``wait_s``; ``splat_training_status`` checks on it later. When Brush is done the splat is cleaned
 (huge and near-camera "floaters" removed), saved in the axes splat viewers expect (Y down, the ComfyUI Image Viewer
@@ -338,11 +342,11 @@ def _slug(name: str) -> str:
 
 
 def _resolve_source(source: str, output_dir: str = ""):
-    """('atlas', world_dir) or ('dataset', folder)."""
+    """('atlas', world_dir), ('dataset', folder) or ('pictures', folder, [pictures]) for a picture set."""
     ref = str(source or "").strip().strip('"')
     if not ref:
-        raise SplatError("name the source: an Atlas world, or a folder with transforms.json or a COLMAP sparse/ folder",
-                         "args")
+        raise SplatError("name the source: an Atlas world, a Dataset of pictures, a folder of pictures, or a folder "
+                         "with transforms.json or a COLMAP sparse/ folder", "args")
     p = Path(ref).expanduser()
     if p.is_file():
         p = p.parent
@@ -351,8 +355,16 @@ def _resolve_source(source: str, output_dir: str = ""):
             return "atlas", p
         if (p / "transforms.json").exists() or (p / "sparse").is_dir():
             return "dataset", p
-        raise SplatError(f"{p} is neither an Atlas world (world.json) nor a dataset (transforms.json / sparse/)",
-                         "args")
+    from agenty_core.tools import splat_images as si
+    found = si.find_picture_set(ref, output_dir)
+    if found:
+        kind, folder, pics = found
+        if not pics:
+            raise SplatError(f"the Dataset {folder.name} has no included pictures", "args")
+        return "pictures", folder, pics
+    if p.is_dir():
+        raise SplatError(f"{p} is neither an Atlas world (world.json), a dataset (transforms.json / sparse/), a "
+                         "Dataset (manifest.json) nor a folder of pictures", "args")
     from agenty_core.tools.atlas_render import resolve_world_dir
     from agenty_core.tools.worldlabs_atlas import AtlasError
     try:
@@ -422,6 +434,22 @@ def _log_tail(jd: Path, n: int = 1500) -> str:
         return ""
 
 
+def _pipeline_tail(jd: Path, n: int = 1500) -> str:
+    try:
+        return (jd / "pipeline.log").read_text(encoding="utf-8", errors="replace")[-n:]
+    except OSError:
+        return ""
+
+
+def _training_started(jd: Path, default: float) -> float:
+    """When Brush started after posing: the first time stage.json said training (its ``training_at``)."""
+    try:
+        from agenty_core.tools.splat_pipeline import read_stage
+        return float(read_stage(jd).get("training_at") or default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
 def _free_comfyui_vram() -> bool:
     try:
         from agenty_core.utils.comfyui_client import get_client
@@ -434,7 +462,8 @@ def _free_comfyui_vram() -> bool:
 
 def start_training(source: str, name: str = "", steps: int = 30000, max_splats: int = 3000000,
                    sh_degree: int = 3, free_vram: bool = True, output_dir: str = "") -> tuple[Path, dict]:
-    kind, src = _resolve_source(source, output_dir)
+    resolved = _resolve_source(source, output_dir)
+    kind, src = resolved[0], resolved[1]
     name = _slug(name) or _slug(src.name)
     if not name:
         raise SplatError("give the splat a name", "args")
@@ -446,12 +475,26 @@ def start_training(source: str, name: str = "", steps: int = 30000, max_splats: 
         if old.get("status") == "running" and _alive(old):
             raise SplatError(f"'{name}' is already training; splat_training_status('{name}') checks on it", "busy")
     if jd.exists():
-        for sub in ("dataset", "brush"):
+        for sub in ("dataset", "brush", "colmap"):
             shutil.rmtree(jd / sub, ignore_errors=True)
+        (jd / "stage.json").unlink(missing_ok=True)
     jd.mkdir(parents=True, exist_ok=True)
     job = {"name": name, "source": str(src), "source_kind": kind, "steps": steps, "max_splats": int(max_splats),
            "sh_degree": int(sh_degree), "status": "preparing", "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    if kind == "atlas":
+    if kind == "pictures":
+        from agenty_core.tools import splat_images as si
+        pics = resolved[2]
+        if len(pics) < si.MIN_PICTURES:
+            raise SplatError(f"{len(pics)} picture(s) in {src.name}: a splat needs at least {si.MIN_PICTURES}, better "
+                             "40-200 taken all round the subject", "args")
+        try:
+            import pycolmap  # noqa: F401  - fail now, not in the child a minute later
+        except ImportError:
+            raise SplatError("pycolmap is not installed, so the pictures' cameras cannot be found. Install it into "
+                             "agentY's Python: pip install \"pycolmap>=4.0\" (or update agentY)", "dependency")
+        job.update(pictures=[str(x) for x in pics], views=len(pics))
+        dataset = jd / "dataset"
+    elif kind == "atlas":
         info = export_atlas_dataset(src, jd / "dataset")
         dataset = jd / "dataset"
         job.update(views=info["views"], init_points=info["points"], cameras=info["cameras"],
@@ -469,9 +512,19 @@ def start_training(source: str, name: str = "", steps: int = 30000, max_splats: 
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    with open(jd / "brush.log", "wb") as log:     # the child keeps its own handle
+    log_name, env = "brush.log", None
+    if kind == "pictures":                         # the child finds the cameras, then runs Brush itself
+        job["brush_command"] = args
+        job["stage"] = "posing"
+        _save_job(jd, job)
+        args = [sys.executable, "-m", "agenty_core.tools.splat_pipeline", str(jd)]
+        log_name = "pipeline.log"
+        core_root = str(Path(__file__).resolve().parents[2])
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(x for x in (core_root, os.environ.get("PYTHONPATH", "")) if x))
+        (jd / "brush.log").write_bytes(b"")
+    with open(jd / log_name, "wb") as log:        # the child keeps its own handle
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                cwd=str(jd), creationflags=flags)   # never the MCP server's stdio pipe
+                                cwd=str(jd), creationflags=flags, env=env)   # never the MCP server's stdio pipe
     _PROCS[name] = proc
     started = time.time()
     try:
@@ -500,6 +553,7 @@ def finish_training(jd: Path, job: dict, open_in_viewer: bool = True) -> dict:
     raw = _result_ply(jd, job)
     if raw is None:
         raise SplatError("Brush finished without writing the splat", "execution", log_tail=_log_tail(jd))
+    _take_posed(jd, job)
     props, a = read_ply(raw)
     a, dropped = prune(props, a, job.get("cameras") or [])
     flipped = flip_x(props, a)
@@ -532,6 +586,24 @@ def finish_training(jd: Path, job: dict, open_in_viewer: bool = True) -> dict:
     job["viewer"] = viewer
     _save_job(jd, job)
     return job
+
+
+def stage_of(jd: Path, job: dict) -> dict:
+    """The picture pipeline's stage.json ({} for other sources)."""
+    if job.get("source_kind") != "pictures":
+        return {}
+    from agenty_core.tools.splat_pipeline import read_stage
+    return read_stage(jd)
+
+
+def _take_posed(jd: Path, job: dict) -> None:
+    """Cameras the picture pipeline found: for the floater cleanup and the viewer's training camera."""
+    posed = stage_of(jd, job).get("posed") or {}
+    for k in ("cameras", "first_camera", "views"):
+        if posed.get(k) is not None:
+            job[k] = posed[k]
+    if posed.get("points") is not None:
+        job["init_points"] = posed["points"]
 
 
 def _sidecar(path: Path, role: str, meta: dict) -> None:
@@ -578,23 +650,59 @@ def _status(jd: Path, job: dict, wait_s: float, open_in_viewer: bool) -> str:
     while True:
         if job.get("status") == "done":
             return json.dumps(_report(jd, job))
+        if job.get("status") == "stopped":
+            raise SplatError("the training was stopped", "stopped", job=job["name"])
         if not _alive(job):
             if _result_ply(jd, job) is not None:
                 job = finish_training(jd, job, open_in_viewer)
                 return json.dumps(_report(jd, job))
             job["status"] = "failed"
             _save_job(jd, job)
+            st = stage_of(jd, job)
+            if st.get("stage") == "failed" and st.get("error") and not str(st["error"]).startswith("Brush stopped"):
+                raise SplatError(str(st["error"]), str(st.get("error_kind") or "execution"), job=job["name"],
+                                 log_tail=_pipeline_tail(jd))
             raise SplatError("Brush stopped without a result (out of GPU memory? see log_tail)", "execution",
-                             log_tail=_log_tail(jd), job=job["name"])
+                             log_tail=_log_tail(jd) or _pipeline_tail(jd), job=job["name"])
         if time.monotonic() >= deadline:
+            st = stage_of(jd, job)
             done = _progress(jd, job)
+            # ETA counts from the start of training (posing first takes its own minutes)
+            t0 = job.get("started", time.time())
+            if st.get("stage") == "training":
+                t0 = max(t0, _training_started(jd, t0))
             el = time.time() - job.get("started", time.time())
-            eta = (el / done * (job["steps"] - done)) if done else None
+            eta = ((time.time() - t0) / done * (job["steps"] - done)) if done else None
+            extra = {"stage": st.get("stage"), "message": st.get("message", "")} if st else {}
             return json.dumps({"status": "running", "job": job["name"], "step": done, "steps": job["steps"],
-                               "elapsed_s": int(el), "eta_s": int(eta) if eta else None,
+                               "elapsed_s": int(el), "eta_s": int(eta) if eta else None, **extra,
                                "next": f"splat_training_status('{job['name']}', wait_s=...) when you want to check again; "
                                        "it finishes the splat and opens it in the viewer when Brush is done."})
         time.sleep(3.0)
+
+
+def stop_training(name: str, output_dir: str = "") -> dict:
+    """Stop a running training (the pipeline child and Brush under it). Not a tool: the viewer's Stop button."""
+    jd, job = _load_job(name, output_dir)
+    if job.get("status") != "running" or not _alive(job):
+        return {"stopped": False, "status": job.get("status")}
+    proc = _PROCS.get(job["name"])
+    pids = []
+    try:
+        import psutil
+        root = psutil.Process(proc.pid if proc is not None else job["pid"])
+        kids = root.children(recursive=True)
+        for p in kids + [root]:
+            pids.append(p.pid)
+            p.kill()
+    except ImportError:
+        if proc is not None:
+            proc.kill()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("stopping splat training %s: %s", name, exc)
+    job["status"] = "stopped"
+    _save_job(jd, job)
+    return {"stopped": True, "pids": pids}
 
 
 def _report(jd: Path, job: dict) -> dict:
@@ -647,8 +755,11 @@ def train_splat(source: str, name: str = "", steps: int = 30000, max_splats: int
     you get status "running" and check later with ``splat_training_status``.
 
     Args:
-        source: an Atlas world (name, or its folder), or a folder holding a Nerfstudio dataset
-            (transforms.json) or a COLMAP one (sparse/).
+        source: an Atlas world (name, or its folder), a folder holding a Nerfstudio dataset
+            (transforms.json) or a COLMAP one (sparse/), or PICTURES WITHOUT CAMERAS: a Dataset of the
+            ComfyUI Image Viewer (its name, set up in the Dataset tab) or a folder of pictures. Their cameras
+            are found first with COLMAP (a few minutes on the CPU; status shows stage "posing"). Needs
+            8+ pictures, better 40-200, overlapping, taken all round the subject; film frames work well.
         name: name of the splat (default: the source's name); saved under output/3d_scenes/splats/<name>/.
         steps: training steps (30000 = full quality; 7000 for a quick look).
         max_splats: upper limit of Gaussians (3,000,000 suits a room; more = finer and heavier files).

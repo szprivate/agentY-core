@@ -43,6 +43,9 @@ dependencies = [
 # tools/reverse_search.py drives the system Chrome/Edge (no browser download);
 # without it the tool answers with a missing_dependency error.
 reverse-search = ["playwright>=1.40"]
+# tools/splat_images.py finds the cameras of a picture set (train_splat from a Dataset or a folder of pictures);
+# without it that source answers with a dependency error. agentY's requirements.txt installs it.
+splat = ["pycolmap>=4.0"]
 
 [tool.setuptools.package-data]
 # The motion-graphics renderer is a Node project shipped inside the package (node_modules are installed on first use).
