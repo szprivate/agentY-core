@@ -21,6 +21,9 @@ beyond the machine image.
   ours links it, any other gets a new volume there (when that machine sells storage). RunPod network volumes
   belong to a data centre, and the pod is placed there. :func:`create_volume` / :func:`resize_volume` /
   :func:`delete_volume` manage them by hand; :func:`state` lists them with their size, cost and models.
+* **Gaussian splats**: :func:`reserve_splat` lends a ready, idle machine to a splat training (its farm helper runs
+  Brush); no render is sent to it and it is not stopped as idle until :func:`release_splat`. A reservation whose
+  job folder no longer says ``running`` is let go by :func:`tick`.
 * **Parity**: :func:`check_parity` compares a workflow's node types and model files against a machine's
   ``/object_info`` and ``/models/<folder>`` before anything is sent to it.
 
@@ -1069,11 +1072,12 @@ def _download(m: dict, j: dict, t: dict, outputs: dict) -> list:
 
 def _pick_machine(j: dict, t: dict) -> Optional[dict]:
     cands = [m for m in _load()["machines"].values()
-             if m["state"] == "ready" and not m.get("task") and (not j["machines"] or m["id"] in j["machines"])
-             and m["id"] not in t["tried"]]
+             if m["state"] == "ready" and not m.get("task") and not m.get("splat")
+             and (not j["machines"] or m["id"] in j["machines"]) and m["id"] not in t["tried"]]
     if not cands and t["tried"]:     # the retry may go back to one it tried when nothing else is there
         cands = [m for m in _load()["machines"].values()
-                 if m["state"] == "ready" and not m.get("task") and (not j["machines"] or m["id"] in j["machines"])]
+                 if m["state"] == "ready" and not m.get("task") and not m.get("splat")
+                 and (not j["machines"] or m["id"] in j["machines"])]
     return min(cands, key=lambda m: (m["done"] + m["failed"], m["usd_per_hour"])) if cands else None
 
 
@@ -1478,7 +1482,11 @@ def tick(dt: Optional[float] = None) -> None:
                     m.update(state="ready", error="", idle_since=_now())
             if m["state"] == "ready" and not m.get("task") and m.get("volume"):
                 _list_models(m)
-            if m["state"] == "ready" and not m.get("task") and m["provider"] != "url":
+            if m.get("splat"):
+                _check_splat(m)
+                if m.get("splat"):
+                    m["idle_since"] = _now()
+            if m["state"] == "ready" and not m.get("task") and not m.get("splat") and m["provider"] != "url":
                 idle = float(st["idle_stop_minutes"]) * 60
                 busy_elsewhere = _queue_len(m) > 0
                 if idle and not busy_elsewhere and _now() - float(m.get("idle_since") or _now()) > idle:
@@ -1507,6 +1515,65 @@ def tick(dt: Optional[float] = None) -> None:
         _save()
 
 
+# ── Gaussian splat training on a machine ─────────────────────────────────────
+def reserve_splat(job: str, job_dir: str, machine_id: str = "") -> dict:
+    """Lend a ready machine with nothing to do to the splat training ``job`` (the one given, else the cheapest).
+    Returns ``{"id", "name", "url", "token", "gpu"}``; the token is for the training's own process only."""
+    with _lock:
+        if _cap_left() <= 0:
+            raise PoolError(f"today's ${_load()['settings']['daily_cap_usd']:.2f} farm cap is reached")
+        ms = _load()["machines"]
+        if machine_id:
+            m = ms.get(machine_id)
+            if not m:
+                raise PoolError(f"No machine {machine_id!r} in the farm")
+            if m["state"] != "ready" or m.get("task") or m.get("splat"):
+                raise PoolError(f"{m['name']} is not ready and free")
+        else:
+            free = [m for m in ms.values() if m["state"] == "ready" and not m.get("task") and not m.get("splat")
+                    and m.get("url")]
+            if not free:
+                busy = any(m["state"] in ("ready", "starting") for m in ms.values())
+                raise PoolError("No farm machine is free right now. " + (
+                    "They are busy or still starting; try again in a moment." if busy else
+                    "Rent one in the Farm space first (any GPU with 16 GB or more), then train again."))
+            m = min(free, key=lambda m: (_queue_len(m), m["usd_per_hour"]))
+        m["splat"] = {"job": job, "dir": str(job_dir), "since": _now()}
+        m["state_note"] = f"Gaussian splat {job}"
+        _save()
+        return {"id": m["id"], "name": m["name"], "url": m["url"], "token": m.get("token") or "",
+                "gpu": m.get("gpu_seen") or m.get("gpu") or ""}
+
+
+def release_splat(machine_id: str, job: str = "") -> None:
+    with _lock:
+        m = _load()["machines"].get(machine_id)
+        if m and m.get("splat") and (not job or m["splat"].get("job") == job):
+            m["splat"] = None
+            m["state_note"] = ""
+            m["idle_since"] = _now()
+            _save()
+
+
+def splat_machine(machine_id: str) -> dict:
+    """The address and token of a machine, for stopping its training from the host."""
+    m = _machine(machine_id)
+    return {"id": m["id"], "name": m["name"], "url": m.get("url") or "", "token": m.get("token") or ""}
+
+
+def _check_splat(m: dict) -> None:
+    """Let go of a reservation whose training ended without saying so (agentY restarted, a crash)."""
+    sp = m["splat"]
+    try:
+        st = json.loads((Path(sp["dir"]) / "job.json").read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError, KeyError, TypeError):
+        st = None
+    if st != "running" and _now() - float(sp.get("since") or 0) > 60:
+        m["splat"] = None
+        m["state_note"] = ""
+        m["idle_since"] = _now()
+
+
 def _loop() -> None:
     while True:
         try:
@@ -1532,6 +1599,8 @@ def _public_machine(m: dict) -> dict:
     out["has_token"] = bool(m.get("token"))
     out["uptime_s"] = int(_now() - m["running_since"]) if m.get("running_since") else 0
     out["cost_usd"] = round(float(m.get("cost_usd") or 0), 4)
+    if m.get("splat"):
+        out["splat"] = {"job": m["splat"].get("job"), "since": m["splat"].get("since")}
     if m.get("task"):
         out["task"] = {"job": m["task"][0], "i": m["task"][1]}
         j = _load()["jobs"].get(m["task"][0])
