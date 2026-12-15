@@ -650,6 +650,8 @@ def _status(jd: Path, job: dict, wait_s: float, open_in_viewer: bool) -> str:
     while True:
         if job.get("status") == "done":
             return json.dumps(_report(jd, job))
+        if job.get("status") == "stopped":
+            raise SplatError("the training was stopped", "stopped", job=job["name"])
         if not _alive(job):
             if _result_ply(jd, job) is not None:
                 job = finish_training(jd, job, open_in_viewer)
@@ -677,6 +679,30 @@ def _status(jd: Path, job: dict, wait_s: float, open_in_viewer: bool) -> str:
                                "next": f"splat_training_status('{job['name']}', wait_s=...) when you want to check again; "
                                        "it finishes the splat and opens it in the viewer when Brush is done."})
         time.sleep(3.0)
+
+
+def stop_training(name: str, output_dir: str = "") -> dict:
+    """Stop a running training (the pipeline child and Brush under it). Not a tool: the viewer's Stop button."""
+    jd, job = _load_job(name, output_dir)
+    if job.get("status") != "running" or not _alive(job):
+        return {"stopped": False, "status": job.get("status")}
+    proc = _PROCS.get(job["name"])
+    pids = []
+    try:
+        import psutil
+        root = psutil.Process(proc.pid if proc is not None else job["pid"])
+        kids = root.children(recursive=True)
+        for p in kids + [root]:
+            pids.append(p.pid)
+            p.kill()
+    except ImportError:
+        if proc is not None:
+            proc.kill()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("stopping splat training %s: %s", name, exc)
+    job["status"] = "stopped"
+    _save_job(jd, job)
+    return {"stopped": True, "pids": pids}
 
 
 def _report(jd: Path, job: dict) -> dict:

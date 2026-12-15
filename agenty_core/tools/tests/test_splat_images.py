@@ -212,6 +212,29 @@ class PipelineJobTests(unittest.TestCase):
                 out = json.loads(st._train("slow", "slow", 1000, 100, 3, 0, False, False, d))
             self.assertEqual((out["status"], out["stage"], out["message"]), ("running", "posing", "Matching the pictures"))
 
+    def test_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            write_dataset(Path(d), "long", 10)
+
+            class Child:
+                def __init__(self, args, **kw):
+                    self.pid, self.code, self.killed = 8, None, False
+
+                def poll(self):
+                    return self.code
+
+                def kill(self):
+                    self.code, self.killed = -9, True
+            with mock.patch.object(st, "brush_exe", return_value=Path(d) / "b"), \
+                    mock.patch.dict(sys.modules, {"pycolmap": types.ModuleType("pycolmap"), "psutil": None}), \
+                    mock.patch.object(st.subprocess, "Popen", Child):
+                st._train("long", "long", 1000, 100, 3, 0, False, False, d)
+                out = st.stop_training("long", d)
+                self.assertTrue(out["stopped"])
+                self.assertTrue(st._PROCS["long"].killed)
+                again = json.loads(st.splat_training_status("long", output_dir=d))
+            self.assertEqual(again["error_kind"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()
