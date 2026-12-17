@@ -76,6 +76,11 @@ class Base(unittest.TestCase):
         p = mock.patch.object(w, "_read_exr", lambda path: np.tile(np.linspace(4.0, 5.0, 1280, dtype="float32"), (720, 1)))
         p.start()
         self.addCleanup(p.stop)
+        # that stub plane is not one surface seen from several cameras, so the view agreement check is off
+        # here; AgreementTests switch it on
+        p = mock.patch.object(w, "AGREE_MIN", 0.0)
+        p.start()
+        self.addCleanup(p.stop)
         self.calls = []
 
     def api(self, routes, downloads=None):
@@ -483,3 +488,47 @@ class OtherTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgreementTests(unittest.TestCase):
+    """A view whose depth does not fit the others' is left out of the mesh and of the context."""
+
+    def world(self, bad_depth):
+        def cam(x):
+            return {"extrinsics": {"position": [x, 0, 0], "quaternion": [0, 0, 0, 1], "coordinateSystem": "rub"},
+                    "intrinsics": {"fx": 1000.0, "fy": 1000.0, "cx": 640.0, "cy": 360.0, "width": 1280, "height": 720}}
+        frames = [{"id": i, "image": f"view_{i:03d}.png", "depth": f"depth_{i:03d}.exr", "camera": cam(x)}
+                  for i, x in enumerate((0.0, 0.5, 1.0))]
+        depths = {"depth_000.exr": 10.0, "depth_001.exr": 10.0, "depth_002.exr": bad_depth}
+        return {"name": "w", "frames": frames}, depths
+
+    def run_check(self, bad_depth):
+        world, depths = self.world(bad_depth)
+        with mock.patch.object(w, "_decode_depth",
+                               lambda p, meta: np.full((180, 320), depths[Path(p).name], dtype="float32")):
+            entry = world["frames"].pop()
+            note = w.check_new_view(Path("/nowhere"), world, entry)
+            world["frames"].append(entry)
+        return world, entry, note
+
+    def test_a_view_that_fits_stays_in_the_mesh(self):
+        _world, entry, note = self.run_check(10.0)
+        self.assertIsNone(note)
+        self.assertGreater(entry["agreement"], 0.9)
+        self.assertTrue(w.meshed(entry))
+
+    def test_a_view_that_does_not_fit_is_left_out(self):
+        world, entry, note = self.run_check(6.0)
+        self.assertIn("left out of the mesh", note)
+        self.assertLess(entry["agreement"], w.AGREE_MIN)
+        self.assertFalse(w.meshed(entry))
+        from agenty_core.tools import atlas_render as ar
+        ctx = ar._pick_context(world, entry["camera"])
+        self.assertNotIn(entry["id"], [f["id"] for f in ctx])
+
+    def test_no_overlap_says_nothing(self):
+        world, depths = self.world(10.0)
+        world["frames"][2]["camera"]["extrinsics"]["quaternion"] = [0, 1, 0, 0]   # looking the other way
+        with mock.patch.object(w, "_decode_depth",
+                               lambda p, meta: np.full((180, 320), depths[Path(p).name], dtype="float32")):
+            self.assertIsNone(w.view_agreement(Path("/nowhere"), world["frames"][2], world["frames"][:2]))

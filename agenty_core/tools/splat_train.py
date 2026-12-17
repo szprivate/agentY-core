@@ -264,7 +264,7 @@ def export_atlas_dataset(world_dir: Path, out: Path, stride: int = 4, conf_min: 
     from PIL import Image
     from agenty_core.tools import worldlabs_atlas as wl
     world = wl._load_world(world_dir)
-    frames = [f for f in world["frames"] if f.get("camera") and f.get("depth")]
+    frames = [f for f in world["frames"] if wl.meshed(f)]
     if len(frames) < 2:
         raise SplatError(f"the world has {len(frames)} view(s) with depth; a splat needs many views from different "
                          "places: grow it first with atlas_capture_around (all round) or atlas_expand_world", "args")

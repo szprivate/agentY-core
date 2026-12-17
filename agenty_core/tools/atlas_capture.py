@@ -103,7 +103,7 @@ def _context(world: dict, targets: list, base: dict, n: int = 4) -> list:
     """The n views with depth nearest any of the targets (position, then looking direction)."""
     scored = []
     for f in world["frames"]:
-        if not (f.get("depth") and f.get("camera")):
+        if not wl.meshed(f):
             continue
         R, t = wl.camera_to_mesh_pose(base, f["camera"])
         fwd = [-R[0][2], -R[1][2], -R[2][2]]
