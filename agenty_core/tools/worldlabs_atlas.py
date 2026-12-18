@@ -809,11 +809,109 @@ def _blockout_depth(wd: Path, entry: dict, given: Optional[dict]) -> None:
         entry["depth_log"] = {"zMin": float(given.get("z_min") or 0.0), "zMax": float(given.get("z_max") or 0.0)}
 
 
+# A view Atlas made can disagree with the others: in one world (2026-12-17) a render for a camera 7 m away
+# and 50 deg wide came back as nearly the same picture as an earlier view, its depth worked out for the new
+# camera, so the mesh got a second train. The posed views of a good world agree to about 1 %.
+AGREE_TOL = 0.05        # a sample agrees when the depth it lands on is within 5 % of where it should be
+AGREE_MIN = 0.35        # a view whose samples agree less than this with the others is left out of the mesh
+AGREE_MIN_SAMPLES = 500 # fewer overlapping samples than this with a view says nothing
+
+
+def meshed(frame: dict) -> bool:
+    """A frame that is part of the world's geometry (and may be shown to Atlas as context)."""
+    return bool(frame.get("depth") and frame.get("camera")) and frame.get("in_mesh", True) is not False
+
+
+def _view_depth(wd: Path, f: dict):
+    import numpy as np
+    return normalize_camera(f["camera"]), np.asarray(_decode_depth(wd / f["depth"], f.get("depth_log") or {}),
+                                                     dtype="float64")
+
+
+def _agree_counts(src, dst, stride: int = 8):
+    """(agreeing, counted) samples of view ``src`` (camera, depth) landing on view ``dst``'s depth."""
+    import numpy as np
+    cam, d = src
+    H, W = d.shape
+    K = cam["K"]
+    sx, sy = K["width"] / W, K["height"] / H
+    ys, xs = np.mgrid[stride // 2:H:stride, stride // 2:W:stride]
+    z = d[ys, xs]
+    ok = np.isfinite(z) & (z > 1e-6)
+    z, u, v = z[ok], (xs[ok] + 0.5) * sx, (ys[ok] + 0.5) * sy
+    pc = np.stack([(u - K["cx"]) / K["fx"] * z, -(v - K["cy"]) / K["fy"] * z, -z], -1)
+    P = pc @ np.asarray(cam["R"], dtype="float64").T + np.asarray(cam["t"], dtype="float64")
+    c2, d2 = dst
+    R2, t2, K2 = np.asarray(c2["R"], dtype="float64"), np.asarray(c2["t"], dtype="float64"), c2["K"]
+    q = (P - t2) @ R2
+    zz = -q[:, 2]
+    front = zz > 1e-6
+    zs = np.where(front, zz, 1.0)
+    h2, w2 = d2.shape
+    px = (q[:, 0] / zs * K2["fx"] + K2["cx"]) * w2 / K2["width"]
+    py = (-q[:, 1] / zs * K2["fy"] + K2["cy"]) * h2 / K2["height"]
+    inside = front & (px >= 0) & (px < w2) & (py >= 0) & (py < h2)
+    if inside.sum() < AGREE_MIN_SAMPLES:
+        return 0, 0
+    seen = d2[py[inside].astype(int), px[inside].astype(int)]
+    good = np.isfinite(seen)
+    if good.sum() < AGREE_MIN_SAMPLES:
+        return 0, 0
+    r = seen[good] / zz[inside][good]
+    return int((np.abs(r - 1.0) < AGREE_TOL).sum()), int(good.sum())
+
+
+def view_agreement(wd: Path, frame: dict, others: list, stride: int = 8) -> Optional[float]:
+    """How well ``frame``'s depth fits the other views', 0..1 (None when no view overlaps enough to tell).
+
+    Its samples are unprojected (z-depth, RUB) into every other view and theirs into it; a sample agrees when
+    the depth it lands on is within AGREE_TOL of where it should be. A view hides part of what another sees,
+    so the better of the two directions counts.
+    """
+    new = _view_depth(wd, frame)
+    fwd = [0, 0]
+    back = [0, 0]
+    for f in others:
+        if f is frame or f.get("id") == frame.get("id"):
+            continue
+        o = _view_depth(wd, f)
+        for acc, (a, b) in ((fwd, (new, o)), (back, (o, new))):
+            h, t = _agree_counts(a, b, stride)
+            acc[0] += h
+            acc[1] += t
+    shares = [h / t for h, t in (fwd, back) if t]
+    return round(max(shares), 3) if shares else None
+
+
+def check_new_view(wd: Path, world: dict, entry: dict) -> Optional[str]:
+    """Mark a new view that disagrees with the world's geometry as left out of the mesh; returns a note or None."""
+    if not (entry.get("depth") and entry.get("camera")):
+        return None
+    others = [f for f in world["frames"] if f is not entry and f.get("id") != entry.get("id") and meshed(f)]
+    if not others:
+        return None
+    try:
+        score = view_agreement(wd, entry, others)
+    except Exception as exc:  # a check must never lose a paid render
+        logger.warning("atlas view agreement check failed: %s", exc)
+        return None
+    if score is None:
+        return None
+    entry["agreement"] = score
+    if score >= AGREE_MIN:
+        return None
+    entry["in_mesh"] = False
+    return (f"view {entry['id']} does not fit the world's other views ({round(score * 100)} % of its depth agrees, "
+            f"good views agree 60 % or more): Atlas made a picture that does not match its camera. It is kept as a "
+            f"picture but left out of the mesh and out of the context for later renders; render it again, maybe "
+            f"from nearer the views the world has.")
+
+
 def build_world_mesh(wd: Path, world: dict, stride: int = 4, max_jump: float = 0.15,
                      conf_min: float = 0.1, max_depth: float = 0.0) -> dict:
     """Rebuild ``world.glb`` from every frame that has a depth map."""
     import numpy as np
-    frames = [f for f in world["frames"] if f.get("depth") and f.get("camera")]
+    frames = [f for f in world["frames"] if meshed(f)]
     if not frames:
         raise AtlasError("none of the world's frames has a depth map, so there is nothing to mesh", "args")
     base = normalize_camera(frames[0]["camera"])
@@ -933,6 +1031,7 @@ def _finish(job: dict, op: dict, output_dir: str = "") -> str:
         if resp.get("promptUsed") and not world.get("prompt_used"):
             world["prompt_used"] = resp["promptUsed"]
     first = len(world["frames"])
+    notes = []
     chisel = kind == "create" and src == "chisel"
     if chisel:
         # A world from a blockout: the cameras and the depth are the blockout's, in its own space and units.
@@ -947,6 +1046,10 @@ def _finish(job: dict, op: dict, output_dir: str = "") -> str:
         entry = _frame_entry(world, wd, first + j, fr, src, op_id)
         if chisel and not entry.get("depth"):
             _blockout_depth(wd, entry, (job.get("input_depths") or [])[j] if j < len(job.get("input_depths") or []) else None)
+        if kind != "create":
+            note = check_new_view(wd, world, entry)
+            if note:
+                notes.append(note)
         world["frames"].append(entry)
     world["operations"].append({"id": op_id, "task": job["task"], "when": time.strftime("%Y-%m-%dT%H:%M:%S")})
     if kind == "create" and src == "text":
@@ -958,7 +1061,7 @@ def _finish(job: dict, op: dict, output_dir: str = "") -> str:
         build_world_mesh(wd, world, **job.get("mesh_opts", {}))
     _save_world(wd, world)
     _pending_path(wd, op_id).unlink(missing_ok=True)
-    return _summary(wd, world, op_id, usage)
+    return _summary(wd, world, op_id, usage, {"notes": notes} if notes else None)
 
 
 def _note_marble_mesh(wd: Path, glb: Path) -> None:
@@ -1157,7 +1260,7 @@ def _expand(name, moves, prompt, fov, context, mesh_detail, timeout_s, output_di
     world = _load_world(wd)
     if not moves or len(moves) > 8:
         raise AtlasError("give 1 to 8 moves", "args")
-    posed = [f for f in world["frames"] if f.get("depth") and f.get("camera")]
+    posed = [f for f in world["frames"] if meshed(f)]
     if context:
         ctx = [f for f in posed if f["id"] in {int(c) for c in context}]
     else:

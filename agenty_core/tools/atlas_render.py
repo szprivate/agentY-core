@@ -198,7 +198,7 @@ def _pick_context(world: dict, cam: dict, n: int = 4) -> list:
     tpos, tfwd = tgt["t"], [-v for v in _col(tgt["R"], 2)]
     scored = []
     for f in world["frames"]:
-        if not (f.get("depth") and f.get("camera")):
+        if not wl.meshed(f):
             continue
         c = wl.normalize_camera(f["camera"])
         fwd = [-v for v in _col(c["R"], 2)]
@@ -339,10 +339,11 @@ def finish_render(job: dict, op: dict) -> str:
     rdir.mkdir(parents=True, exist_ok=True)
     idx = _next_index(rdir)
     raw = rdir / f"render_{idx:03d}.png"
-    added = None
+    added, left_out = None, None
     if job.get("add_to_world"):
         entry = wl._frame_entry(world, wd, max([f["id"] for f in world["frames"]] + [-1]) + 1, fr, "render", op_id)
         shutil.copyfile(wd / entry["image"], raw)
+        left_out = wl.check_new_view(wd, world, entry)
         world["frames"].append(entry)
         added = entry["id"]
         wl.build_world_mesh(wd, world, **job.get("mesh_opts", {}))
@@ -386,6 +387,8 @@ def finish_render(job: dict, op: dict) -> str:
         out["glb"] = str(wd / world["glb"])
     if upscale_error:
         out["upscale_error"] = upscale_error
+    if added is not None and left_out:
+        out["left_out_of_mesh"] = left_out
     return json.dumps(out)
 
 
@@ -491,7 +494,7 @@ def world_scene(wd: Path, world: dict) -> dict:
         # A world chiselled from a blockout: its cameras are in the blockout's space, the mesh in the first meshed
         # view's frame - so the world goes where the blockout is, upright as it was (auto-orient stands down).
         from agenty_core.tools.previz_shot import matrix_to_euler
-        meshed = [f for f in world["frames"] if f.get("depth") and f.get("camera")]
+        meshed = [f for f in world["frames"] if wl.meshed(f)]
         first = wl.normalize_camera((meshed or [None])[0]["camera"]) if meshed else base
         pos, rot = [float(v) for v in first["t"]], matrix_to_euler(first["R"])
         model["position"], model["rotation"] = [round(v, 6) for v in pos], [round(v, 4) for v in rot]
