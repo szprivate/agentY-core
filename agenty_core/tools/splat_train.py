@@ -460,15 +460,29 @@ def _free_comfyui_vram() -> bool:
         return False
 
 
+def _farm_release(job: dict) -> None:
+    f = job.get("farm") or {}
+    if f.get("machine"):
+        try:
+            from agenty_core.utils import gpu_pool
+            gpu_pool.release_splat(f["machine"], job["name"])
+        except Exception as exc:  # noqa: BLE001
+            logger.info("could not hand farm machine %s back: %s", f.get("machine"), exc)
+
+
 def start_training(source: str, name: str = "", steps: int = 30000, max_splats: int = 3000000,
-                   sh_degree: int = 3, free_vram: bool = True, output_dir: str = "") -> tuple[Path, dict]:
+                   sh_degree: int = 3, free_vram: bool = True, output_dir: str = "", where: str = "local",
+                   machine: str = "") -> tuple[Path, dict]:
+    """``where="farm"``: Brush runs on a ready machine of the viewer's Farm (``machine``, else the cheapest free
+    one); posing still runs here on the CPU."""
     resolved = _resolve_source(source, output_dir)
     kind, src = resolved[0], resolved[1]
     name = _slug(name) or _slug(src.name)
     if not name:
         raise SplatError("give the splat a name", "args")
     steps = max(500, int(steps))
-    exe = brush_exe()                              # first: a missing Brush fails now, not after the export
+    farm = str(where or "local").lower() == "farm"
+    exe = Path("brush_app") if farm else brush_exe()   # first: a missing Brush fails now, not after the export
     jd = _splat_root(output_dir) / name
     if _job_path(jd).exists():
         old = json.loads(_job_path(jd).read_text(encoding="utf-8"))
@@ -507,24 +521,39 @@ def start_training(source: str, name: str = "", steps: int = 30000, max_splats: 
     if job.get("eval_split"):
         args += ["--eval-split-every", str(job["eval_split"]), "--eval-every", str(max(500, steps // 10)),
                  "--eval-save-to-disk"]
-    vram = _free_comfyui_vram() if free_vram else False
+    vram = _free_comfyui_vram() if free_vram and not farm else False
+    reserved = None
+    if farm:
+        from agenty_core.utils import gpu_pool
+        try:
+            reserved = gpu_pool.reserve_splat(name, str(jd), machine)
+        except gpu_pool.PoolError as exc:
+            raise SplatError(str(exc), "farm")
+        job["farm"] = {"machine": reserved["id"], "name": reserved["name"], "gpu": reserved["gpu"]}
+        job["dataset"] = str(dataset)
     (jd / "brush").mkdir(exist_ok=True)
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     log_name, env = "brush.log", None
-    if kind == "pictures":                         # the child finds the cameras, then runs Brush itself
+    if kind == "pictures" or farm:                 # the child finds the cameras, then runs Brush itself
         job["brush_command"] = args
-        job["stage"] = "posing"
+        job["stage"] = "posing" if kind == "pictures" else "uploading"
         _save_job(jd, job)
         args = [sys.executable, "-m", "agenty_core.tools.splat_pipeline", str(jd)]
         log_name = "pipeline.log"
         core_root = str(Path(__file__).resolve().parents[2])
         env = dict(os.environ, PYTHONPATH=os.pathsep.join(x for x in (core_root, os.environ.get("PYTHONPATH", "")) if x))
+        if reserved:
+            env.update(AGENTY_FARM_URL=reserved["url"], AGENTY_FARM_TOKEN=reserved["token"])
         (jd / "brush.log").write_bytes(b"")
-    with open(jd / log_name, "wb") as log:        # the child keeps its own handle
-        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                cwd=str(jd), creationflags=flags, env=env)   # never the MCP server's stdio pipe
+    try:
+        with open(jd / log_name, "wb") as log:    # the child keeps its own handle
+            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    cwd=str(jd), creationflags=flags, env=env)   # never the MCP server's stdio pipe
+    except Exception:
+        _farm_release(job)
+        raise
     _PROCS[name] = proc
     started = time.time()
     try:
@@ -653,6 +682,7 @@ def _status(jd: Path, job: dict, wait_s: float, open_in_viewer: bool) -> str:
         if job.get("status") == "stopped":
             raise SplatError("the training was stopped", "stopped", job=job["name"])
         if not _alive(job):
+            _farm_release(job)
             if _result_ply(jd, job) is not None:
                 job = finish_training(jd, job, open_in_viewer)
                 return json.dumps(_report(jd, job))
@@ -700,8 +730,18 @@ def stop_training(name: str, output_dir: str = "") -> dict:
             proc.kill()
     except Exception as exc:  # noqa: BLE001
         logger.info("stopping splat training %s: %s", name, exc)
+    f = job.get("farm") or {}
+    if f.get("machine"):                          # Brush runs over there: stop it too
+        try:
+            from agenty_core.tools import splat_farm
+            from agenty_core.utils import gpu_pool
+            m = gpu_pool.splat_machine(f["machine"])
+            splat_farm.stop(m["url"], m["token"], job["name"])
+        except Exception as exc:  # noqa: BLE001
+            logger.info("stopping splat %s on the farm: %s", name, exc)
     job["status"] = "stopped"
     _save_job(jd, job)
+    _farm_release(job)
     return {"stopped": True, "pids": pids}
 
 
@@ -729,8 +769,9 @@ def _guard(fn):
 
 
 @_guard
-def _train(source, name, steps, max_splats, sh_degree, wait_s, free_vram, open_in_viewer, output_dir):
-    jd, job = start_training(source, name, steps, max_splats, sh_degree, free_vram, output_dir)
+def _train(source, name, steps, max_splats, sh_degree, wait_s, free_vram, open_in_viewer, output_dir, on_farm=False):
+    jd, job = start_training(source, name, steps, max_splats, sh_degree, free_vram, output_dir,
+                             where="farm" if on_farm else "local")
     out = json.loads(_status(jd, job, wait_s, open_in_viewer))
     out.setdefault("dataset", {"views": job.get("views"), "init_points": job.get("init_points")})
     return json.dumps(out)
@@ -744,7 +785,8 @@ def _check(name, wait_s, open_in_viewer, output_dir):
 
 @tool
 def train_splat(source: str, name: str = "", steps: int = 30000, max_splats: int = 3000000, sh_degree: int = 3,
-                wait_s: int = 600, free_vram: bool = True, open_in_viewer: bool = True, output_dir: str = "") -> str:
+                wait_s: int = 600, free_vram: bool = True, open_in_viewer: bool = True, output_dir: str = "",
+                on_farm: bool = False) -> str:
     """Train a Gaussian splat (an explorable 3D scene) from posed pictures, locally on the GPU with Brush.
 
     The source is usually an Atlas world: its views already carry cameras and depth. A splat needs MANY
@@ -768,17 +810,20 @@ def train_splat(source: str, name: str = "", steps: int = 30000, max_splats: int
         free_vram: ask ComfyUI to unload its models first (training shares the GPU).
         open_in_viewer: open the result in the ComfyUI Image Viewer's 3D view when done.
         output_dir: save under this folder instead of ComfyUI's output/3d_scenes/splats.
+        on_farm: train on a rented GPU of the viewer's Farm instead of this computer (only when the user asks
+            for it: it costs money). A machine must be ready in the Farm space; the cameras are still found here.
 
     Returns:
         JSON: status "ok" with splat (.ply, standard 3DGS), splat_lite (colour only), preview (a render of
         a held-out view, also shown in chat), splats, viewer tab - or status "running" with step / eta_s -
-        or {"error", "error_kind"} (args, dependency: Brush could not be installed, execution, busy).
+        or {"error", "error_kind"} (args, dependency: Brush could not be installed, execution, busy, farm: no
+        free Farm machine).
     """
     from agenty_core.utils import execution_mode
-    refusal = execution_mode.local_only_refusal("train_splat")
+    refusal = None if on_farm else execution_mode.local_only_refusal("train_splat")
     if refusal:                       # cloud mode: Brush needs this machine's GPU
         return json.dumps(refusal)
-    return _train(source, name, steps, max_splats, sh_degree, wait_s, free_vram, open_in_viewer, output_dir)
+    return _train(source, name, steps, max_splats, sh_degree, wait_s, free_vram, open_in_viewer, output_dir, on_farm)
 
 
 @tool
