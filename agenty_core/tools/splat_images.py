@@ -30,6 +30,8 @@ EXHAUSTIVE_MAX = 200           # every pair up to this many pictures; sequential
 MIN_PICTURES = 8               # fewer cannot make a splat worth the wait
 MAX_IMAGE_SIZE = 1600          # SIFT on at most this long a side (COLMAP's default is 3200; this halves the time)
 TARGET_DEPTH = 4.0             # median camera-to-point distance after normalising
+TRAIN_MAX_SIDE = 1600          # pictures Brush trains on are at most this long a side (phone photos are 12-48 MP:
+                               # at full size they cost GPU memory and time, most of all on a 16 GB laptop)
 
 
 class PosingError(Exception):
@@ -235,8 +237,24 @@ def write_points_ply(path: Path, P, C) -> None:
         fh.write(rec.tobytes())
 
 
-def write_dataset(rec, und: Path, out: Path, eval_view: bool = True) -> dict:
-    """The undistorted reconstruction as a Nerfstudio dataset (like ``export_atlas_dataset``'s)."""
+def _fit_picture(src: Path, dst: Path, max_side: int):
+    """Copy ``src`` to ``dst``, scaled down to ``max_side`` on its long side (0 = as it is). Returns the factor."""
+    from PIL import Image
+    with Image.open(src) as im:
+        w, h = im.size
+        f = min(1.0, float(max_side) / max(w, h)) if max_side else 1.0
+        if f >= 0.999:
+            shutil.copyfile(src, dst)
+            return 1.0, (w, h)
+        size = (max(1, round(w * f)), max(1, round(h * f)))
+        small = im.convert("RGB").resize(size, Image.LANCZOS)
+        small.save(dst, quality=95) if dst.suffix.lower() in (".jpg", ".jpeg") else small.save(dst)
+        return size[0] / w, size
+
+
+def write_dataset(rec, und: Path, out: Path, eval_view: bool = True, max_side: int = TRAIN_MAX_SIDE) -> dict:
+    """The undistorted reconstruction as a Nerfstudio dataset (like ``export_atlas_dataset``'s); pictures longer
+    than ``max_side`` are scaled down, their lens with them."""
     import numpy as np
     out.mkdir(parents=True, exist_ok=True)
     (out / "images").mkdir(exist_ok=True)
@@ -251,10 +269,10 @@ def write_dataset(rec, und: Path, out: Path, eval_view: bool = True) -> dict:
         cam = rec.cameras[im.camera_id]
         K = np.asarray(cam.calibration_matrix(), dtype="float64")
         name = f"images/{Path(im.name).name}"
-        shutil.copyfile(und / "images" / im.name, out / name)
-        entries.append({"file_path": name, "transform_matrix": g.tolist(), "fl_x": float(K[0, 0]),
-                        "fl_y": float(K[1, 1]), "cx": float(K[0, 2]), "cy": float(K[1, 2]),
-                        "w": int(cam.width), "h": int(cam.height)})
+        f, (w, h) = _fit_picture(und / "images" / im.name, out / name, max_side)
+        entries.append({"file_path": name, "transform_matrix": g.tolist(), "fl_x": float(K[0, 0]) * f,
+                        "fl_y": float(K[1, 1]) * f, "cx": float(K[0, 2]) * f, "cy": float(K[1, 2]) * f,
+                        "w": int(w), "h": int(h)})
         cams.append(g[:3, 3].tolist())
     if not entries:
         raise PosingError("COLMAP placed no cameras")

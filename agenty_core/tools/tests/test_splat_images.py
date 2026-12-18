@@ -113,6 +113,20 @@ class FrameTests(unittest.TestCase):
             np.testing.assert_allclose(g[:3, :3] @ g[:3, :3].T, np.eye(3), atol=1e-9)
 
 
+class FitPictureTests(unittest.TestCase):
+    def test_big_pictures_are_scaled_with_their_lens(self):
+        with tempfile.TemporaryDirectory() as d:
+            big, small = Path(d) / "big.jpg", Path(d) / "small.png"
+            Image.new("RGB", (4000, 3000)).save(big)
+            Image.new("RGB", (800, 600)).save(small)
+            f, size = si._fit_picture(big, Path(d) / "a.jpg", 1600)
+            self.assertEqual((round(f, 3), size), (0.4, (1600, 1200)))
+            with Image.open(Path(d) / "a.jpg") as im:
+                self.assertEqual(im.size, (1600, 1200))
+            self.assertEqual(si._fit_picture(small, Path(d) / "b.png", 1600), (1.0, (800, 600)))
+            self.assertEqual(si._fit_picture(big, Path(d) / "c.jpg", 0)[0], 1.0)
+
+
 class PipelineJobTests(unittest.TestCase):
     def test_too_few_pictures(self):
         with tempfile.TemporaryDirectory() as d:
