@@ -42,6 +42,32 @@ class AnimateSceneTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=(action, opts)):
                 a.request_body(action, opts)
 
+    def test_car_and_motion_path_actions(self):
+        page = _Page(lambda body: {"state": "done", "result": {"item": body["item"]}})
+        for action, opts in (
+            ("car_info", {"forward": "-X"}),
+            ("car_rig", {"target": "new", "wheels": ["0.0", "0.1", "2", "3"], "drift": 70,
+                         "terrain": "auto", "suspension": 15, "rear_damping": 80}),
+            ("motion_path", {"points": [[0, 0, 0], [1, 0, 5]], "from": 0, "to": 32}),
+            ("car_record", {}), ("car_remove", {}),
+        ):
+            options = {"item": "Car", **opts}
+            result = self.run_with(page, a.animate_scene, action=action, options=options)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(page.posted[-1], ("/imageviewer/rig/agent", {"action": action, **options}))
+
+    def test_invalid_drives_do_not_reach_the_page(self):
+        page = _Page(None)
+        for opts in ({"drift": 101}, {"front_spring": False}, {"steering": -1}, {"live": "true"},
+                     {"wheels": ["1", "1.1", "2", "3"]}, {"wheels": ["1", "1", "2", "3"]},
+                     {"terrain": {}}, {"forward": "+Y"}, {"typo": 12}):
+            self.assertEqual(self.run_with(page, a.animate_scene, action="car_rig",
+                                           options={"item": "Car", **opts})["status"], "error")
+        for opts in ({"points": [[0, 0], [5, 0]]}, {"to": 0}, {"from": 3.5}, {"points": [[0, 0, 0]] * 2}):
+            with self.assertRaises(ValueError):
+                a.request_body("motion_path", {"item": "Car", "points": [[0, 0, 0], [5, 0, 0]], **opts})
+        self.assertFalse(page.posted)
+
     def test_terrain_request_bodies(self):
         stroke = {"tool": "flatten", "points": [[0, -50], [0, 50]], "radius": 8, "to": 5}
         self.assertEqual(a.request_body("terrain_sculpt", {"strokes": [stroke]}), {"action": "terrain_sculpt", "strokes": [stroke]})

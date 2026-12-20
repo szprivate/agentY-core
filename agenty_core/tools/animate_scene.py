@@ -17,6 +17,7 @@ keyed with a full turn over every clip's frames, then a render of each clip thro
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Optional
 
@@ -27,6 +28,7 @@ from agenty_core.tools.animate_character import ask_viewer
 # rig_routes.AGENT_ACTIONS lists them too).
 ACTIONS = (
     "scene_info", "scene_set", "add_model", "add_shape", "remove_item", "item_set", "add_camera", "set_camera", "turntable", "render", "playblast",
+    "car_info", "car_rig", "car_record", "car_remove", "motion_path",
     "key_set", "key_delete", "key_list",
     "layer_set", "layer_remove", "layer_merge_down",
     "display_layer_add", "display_layer_set", "display_layer_list",
@@ -44,6 +46,8 @@ ACTIONS = (
 NEEDS = {
     "add_model": ("path",), "set_camera": ("camera",), "ground": ("item",),
     "item_set": ("item",),
+    "car_info": ("item",), "car_rig": ("item",), "car_record": ("item",), "car_remove": ("item",),
+    "motion_path": ("item", "points"),
     "key_set": ("item", "prop"), "key_delete": ("item",), "key_list": ("item",),
     "layer_set": ("layer",), "layer_remove": ("layer",), "layer_merge_down": ("layer",),
     "display_layer_add": ("items",), "display_layer_set": ("layer",),
@@ -69,6 +73,53 @@ def _error(msg: str) -> str:
     return json.dumps({"status": "error", "error": msg})
 
 
+_CAR_TUNING = ("follow", "drift", "suspension", "steering", "front_spring", "rear_spring",
+               "front_damping", "rear_damping")
+
+
+def _drive_options(action: str, opts: dict) -> None:
+    fields = {
+        "car_info": ("forward",),
+        "car_rig": ("forward", "target", "terrain", "wheels", "live", *_CAR_TUNING),
+        "car_record": (), "car_remove": (),
+        "motion_path": ("points", "from", "to", "forward"),
+    }
+    unknown = opts.keys() - {"item", *fields[action]}
+    if unknown:
+        raise ValueError(f"{action}: unknown fields {sorted(unknown)}")
+    for key in ("item", "target", "terrain"):
+        if key in opts and (not isinstance(opts[key], str) or not opts[key].strip()):
+            raise ValueError(f"options.{key} must be a name or ID")
+    axes = ("+Z", "-Z", "+X", "-X") + (("keep",) if action == "motion_path" else ())
+    if "forward" in opts and opts["forward"] not in axes:
+        raise ValueError(f"options.forward is one of {axes}")
+    if action == "motion_path":
+        points = opts["points"]
+        if not isinstance(points, list) or len(points) < 2 or not all(
+            isinstance(p, list) and len(p) == 3 and all(type(x) in (float, int) and math.isfinite(x) for x in p)
+            for p in points
+        ):
+            raise ValueError("motion_path needs at least two finite XYZ points")
+        if any(a == b for a, b in zip(points, points[1:])):
+            raise ValueError("Remove consecutive duplicate points")
+        for key in ("from", "to"):
+            if key in opts and (type(opts[key]) is not int or opts[key] < 0):
+                raise ValueError(f"options.{key} must be a nonnegative whole frame")
+        if "to" in opts and opts["to"] <= opts.get("from", 0):
+            raise ValueError("motion_path needs increasing frames")
+    if "wheels" in opts:
+        ids = opts["wheels"]
+        if (not isinstance(ids, list) or len(ids) != 4 or
+                not all(isinstance(i, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)*", i) for i in ids) or
+                len(set(ids)) != 4 or any(i.startswith(j + ".") for i in ids for j in ids)):
+            raise ValueError("wheels needs four distinct, non-overlapping part IDs from car_info")
+    if "live" in opts and type(opts["live"]) is not bool:
+        raise ValueError("options.live must be boolean")
+    for key in _CAR_TUNING:
+        if key in opts and (type(opts[key]) not in (int, float) or not 0 <= opts[key] <= 100):
+            raise ValueError(f"options.{key} must be 0 to 100")
+
+
 def request_body(action: str, options: Optional[dict] = None) -> dict:
     """What the viewer's /imageviewer/rig/agent takes for a scene action."""
     if action not in ACTIONS:
@@ -78,6 +129,8 @@ def request_body(action: str, options: Optional[dict] = None) -> dict:
     for k in NEEDS.get(action, ()):
         if opts.get(k) in (None, "", []):
             raise ValueError(f"{action} needs options.{k}")
+    if action.startswith("car_") or action == "motion_path":
+        _drive_options(action, opts)
     if action in ("render", "playblast"):
         if opts.get("format") and opts["format"] not in RENDER_FORMATS:
             raise ValueError(f"options.format is one of: {', '.join(RENDER_FORMATS)}")
@@ -108,7 +161,7 @@ def request_body(action: str, options: Optional[dict] = None) -> dict:
 
 @tool
 def animate_scene(action: str, options: Optional[dict] = None, timeout_seconds: float = 900.0) -> str:
-    """Work on the 3D scene open in the ComfyUI Image Viewer: clips, cameras, turntables, renders, keys, layers, terrain.
+    """Edit the open Image Viewer 3D scene with car rigs, motion paths, terrain, clips, cameras, renders, keys and layers.
 
     animate_character does a character's rig and AI motion; this does the rest of the 3D space. The browser
     must be open on the 3D scene. get_viewer_state() shows its shot, cameras, clips and layers (scene3d).
@@ -151,6 +204,20 @@ def animate_scene(action: str, options: Optional[dict] = None, timeout_seconds: 
             lag (frames) or lag_seconds: the orbit's centre trails the subject by that much while the camera
             keeps looking at it, so a car DRIVES THROUGH the picture instead of standing still in its middle
             (with degrees small, e.g. 30-90, for a tracking shot that falls behind; lag 0 = locked on).
+            Cars and paths in the Rig menu (item is required, by name or ID):
+            "car_info" {item, forward} lists rigid model parts, detected wheel IDs, locators, terrains and current rig.
+            "car_rig" {item, forward (+Z default, -Z, +X or -X), wheels (four part ID strings in front left,
+            front right, rear left, rear right order, omitted for auto-detection or to keep current assignments),
+            target ("new" copies base position keys to a locator, same-parent locator name/ID, or "off" for car keys),
+            terrain ("auto" for visible walkable surfaces, terrain name/ID or "off"), follow, drift, suspension,
+            steering, front_spring, rear_spring, front_damping, rear_damping (all 0-100 with a locator).
+            Omitted settings persist. Set live:true to discard a recorded take. Four separate wheels required.
+            "motion_path" {item, points:[[x,y,z],...], from, to, forward} bakes a spline to base position keys
+            in parent space, replacing keys in range (default whole shot). An axis also replaces yaw orientation.
+            Use "keep" for unchanged rotation. Defaults to car forward, -Z for cameras, keep otherwise.
+            A live car redirects to its locator. Animate that locator before "car_record" {item}, which replaces
+            the car's take for the whole shot. "car_remove" {item} keeps the locator and keys.
+            Use car_rig terrain contact for a rigged drive. For other items use
             "ground" {item, terrain (default the only one; none = y 0), step (frames: also key it every step
             frames, so a drive follows the hills between its keys - 2-3 for a car on hills), tilt (default true:
             leans it with the slope, heading kept; false = level), smooth (frames: the lean averaged over that
