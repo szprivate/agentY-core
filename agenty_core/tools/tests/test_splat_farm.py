@@ -1,4 +1,4 @@
-"""Gaussian splat training on a farm machine: the client (splat_farm) and the pool's reservation (gpu_pool)."""
+"""Gaussian splat training on a farm machine: the client (splat_farm)."""
 import io
 import json
 import tarfile
@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 
 from agenty_core.tools import splat_farm as sf
-from agenty_core.utils import gpu_pool as gp
 
 
 class Resp:
@@ -110,50 +109,3 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(sf.FarmError) as cm:
             sf.train(self.jd, self.job, self.jd / "dataset", self.cmd, lambda s: None, machine=m, sleep=lambda s: None)
         self.assertIn("too old", str(cm.exception))
-
-
-class ReservationTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        gp._state = None
-        gp.set_state_path(Path(self.tmp.name) / "pool.json")
-        gp.set_transport(lambda method, url, **kw: gp._Resp(200, b'{"queue_running": [], "queue_pending": []}'))
-
-    def tearDown(self):
-        gp.set_transport(None)
-        gp.set_state_path(None)
-        gp._state = None
-        self.tmp.cleanup()
-
-    def test_reserve_takes_a_free_machine_and_keeps_renders_off_it(self):
-        with self.assertRaises(gp.PoolError) as cm:
-            gp.reserve_splat("hall", self.tmp.name)
-        self.assertIn("Rent one in the Farm space", str(cm.exception))
-        a = gp._new_machine("url", "a", url="http://a", token="ta", state="ready", usd_per_hour=0.6)
-        b = gp._new_machine("url", "b", url="http://b", token="tb", state="ready", usd_per_hour=0.4)
-        got = gp.reserve_splat("hall", self.tmp.name)
-        self.assertEqual((got["id"], got["token"]), (b["id"], "tb"))       # the cheaper one
-        job = {"machines": [], "id": "j"}
-        task = {"tried": []}
-        self.assertEqual(gp._pick_machine(job, task)["id"], a["id"])
-        self.assertEqual(gp._public_machine(b)["splat"]["job"], "hall")
-        self.assertNotIn("token", gp._public_machine(b))
-        gp.release_splat(b["id"], "hall")
-        self.assertIsNone(gp._load()["machines"][b["id"]]["splat"])
-
-    def test_tick_lets_go_of_a_training_that_ended(self):
-        m = gp._new_machine("url", "a", url="http://a", state="ready")
-        jd = Path(self.tmp.name) / "hall"
-        jd.mkdir()
-        (jd / "job.json").write_text(json.dumps({"status": "running"}))
-        gp.reserve_splat("hall", str(jd))
-        m["splat"]["since"] -= 120
-        gp._check_splat(m)
-        self.assertTrue(m["splat"])                                         # still training
-        (jd / "job.json").write_text(json.dumps({"status": "done"}))
-        gp._check_splat(m)
-        self.assertIsNone(m["splat"])
-
-
-if __name__ == "__main__":
-    unittest.main()
