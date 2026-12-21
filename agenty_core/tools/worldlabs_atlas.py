@@ -979,7 +979,7 @@ def _save_pending(wd: Path, op: dict, job: dict) -> None:
 def _find_pending(op_id: str, output_dir: str = "") -> tuple[Optional[Path], Optional[dict]]:
     roots = [_root_dir(output_dir)]
     try:                                       # a splats2Mesh job of a Marble world is recorded in the Marble folder
-        from agenty_core.tools.worldlabs_marble import _root_dir as marble_root
+        from agenty_core.tools.atlas_splat_input import _root_dir as marble_root
         roots.append(marble_root(output_dir))
     except Exception:  # noqa: BLE001
         pass
@@ -1322,10 +1322,8 @@ def atlas_splat_to_mesh(splat_path: str, name: str = "", texture_mode: str = "im
     """Turn a Gaussian-splat scene into a GLB mesh with Atlas's splats2Mesh, so it can be flown through
     with ``render_camera_move(model=...)``. Billed to the World Labs Atlas credits.
 
-    ``splat_path`` is any of: the NAME of a Marble world made by marble_create_world (its SPZ is used,
-    fetched first if it is not on disk; the mesh lands in that world's folder as mesh.glb), the path of a
-    ``.spz`` (e.g. a Marble export), or the path of a 3DGS ``.ply`` (a trained splat or a Marble PLY; it is
-    converted to SPZ first, axes unchanged).
+    Accepts a saved Marble world with a local SPZ, a .spz file or a 3DGS .ply
+    file (converted to SPZ first, axes unchanged).
 
     Args:
         splat_path: a Marble world name, or a local .spz / .ply file (uploaded as a project asset).
@@ -1343,7 +1341,7 @@ def atlas_splat_to_mesh(splat_path: str, name: str = "", texture_mode: str = "im
 
 @_guard
 def _splat_mesh(splat_path, name, texture_mode, target_faces, timeout_s, output_dir):
-    from agenty_core.tools.worldlabs_marble import splat_for_mesh
+    from agenty_core.tools.atlas_splat_input import splat_for_mesh
     if texture_mode not in ("image_texture", "vertex_color", "none"):
         raise AtlasError("texture_mode must be image_texture, vertex_color or none", "args")
     spz, wd, stem, source = splat_for_mesh(splat_path, name, output_dir)

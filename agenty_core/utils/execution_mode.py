@@ -120,7 +120,7 @@ CLOUD_LIMITS = [
     {"id": "splat_training", "label": "Gaussian splat training (Brush)",
      "tools": ("train_splat", "splat_training_status"),
      "advice": "Brush trains on a local GPU and cannot run on Comfy Cloud. Use a machine with a GPU in local "
-               "mode, or an Atlas / Marble world (hosted) instead."},
+               "mode, or an Atlas world (hosted) instead."},
     {"id": "lora_training_local", "label": "Local LoRA training",
      "tools": ("train_lora_local",),
      "advice": "Local LoRA training (ai-toolkit / musubi) needs this machine's GPU. A hosted trainer (fal) works "

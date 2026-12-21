@@ -1,6 +1,6 @@
 """SpAItial Echo: a navigable Gaussian-splat world from one picture, a 360 panorama or a text prompt.
 
-A second world generator beside World Labs (``worldlabs_atlas.py`` / ``worldlabs_marble.py``): SpAItial is a
+A second world generator beside World Labs (``worldlabs_atlas.py``): SpAItial is a
 European company (Munich) and its Developer API (``https://api.spaitial.ai``, docs https://docs.spaitial.ai/api)
 is a plain REST API, written here from its published reference, not from any SDK or plugin.
 
@@ -456,7 +456,7 @@ def echo_create_world(name: str, image: str = "", prompt: str = "", model: str =
                       timeout_s: int = 1800, output_dir: str = "") -> str:
     """Make a navigable Gaussian-splat world with SpAItial Echo from ONE picture, a 360 panorama, or a prompt.
 
-    The second world generator beside World Labs Atlas / Marble (SpAItial, a European company). PAID:
+    The second world generator beside World Labs Atlas (SpAItial, a European company). PAID:
     echo-2 160 credits (US$ 1.60, about 8 minutes), echo-hq 800 credits (US$ 8, about an hour). Say the cost
     before calling; ``dry_run=true`` returns the request and the price without spending anything. One call =
     one world: do not loop.
